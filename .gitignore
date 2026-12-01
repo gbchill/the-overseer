@@ -35,3 +35,6 @@ Thumbs.db
 # Project
 .venv/
 pi/models/*.task
+
+# Accuracy session logs (numbers only, but personal)
+data/

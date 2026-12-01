@@ -4,9 +4,11 @@ bite_watch.py - nail-biting prototype (v0.3).
 
 What it does:
   webcam -> MediaPipe HandLandmarker + FaceLandmarker
-  A BITE is counted only when BOTH are true for >= HOLD seconds:
+  A BITE is counted only when ALL are true:
     1. a fingertip is at the mouth   (distance / face size < --thresh)
-    2. the mouth is moving           (lips or jaw open/close, "chewing", > --chew)
+       in >= --near-frac of the frames of the last --hold seconds, and right now
+    2. the streak has lasted >= --hold seconds
+    3. the mouth is moving           (lips or jaw open/close, "chewing", > --chew)
   Just resting a finger on your lips (thinking pose) does NOT count.
   On a bite, the Bluetooth speaker beeps, and repeats every --repeat s while it lasts.
 
@@ -26,11 +28,15 @@ Run:
   .venv/bin/python pi/bite_watch.py --chew 0.03   # count with smaller mouth movement
   .venv/bin/python pi/bite_watch.py --no-web      # terminal only
   .venv/bin/python pi/bite_watch.py --no-sound    # count only, no beeps
+  .venv/bin/python pi/bite_watch.py --eval        # guided accuracy session (see EVAL_SCRIPT)
 """
 
 import argparse
 import asyncio
+import csv
 import math
+import os
+import sys
 import threading
 import time
 from collections import deque
@@ -40,6 +46,7 @@ from pathlib import Path
 
 import cv2
 import mediapipe as mp
+import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
@@ -96,6 +103,26 @@ class LiteHands:
     def close(self):
         self._h.close()   # stand-in result for frames where the hand model is skipped
 
+EVAL_DIR = Path(__file__).resolve().parent.parent / "data" / "eval"   # numbers only, gitignored
+# (label, seconds, what to do). "bite_*" labels are positives; everything else should NOT fire.
+EVAL_SCRIPT = [
+    ("idle",          20, "Sit normally, hands away from your face. Look at the screen."),
+    ("talk",          20, "Talk / read out loud. Hands away from your face."),
+    ("bite_right",    30, "BITE your nails, RIGHT hand. Switch fingers a few times."),
+    ("finger_rest",   20, "Finger resting on your lips (thinking pose). Don't chew, don't talk."),
+    ("chin_rest",     20, "Rest your chin / cheek on your hand. Shift around a bit."),
+    ("drink",         20, "Drink from a cup or bottle a few times (mime it if you have none)."),
+    ("scratch",       20, "Scratch your face, rub your eyes, touch your nose, adjust glasses."),
+    ("pass_by",       20, "Move your hands around in front of your face, reach past it."),
+    ("bite_left",     30, "BITE your nails, LEFT hand. Switch fingers a few times."),
+    ("phone",         20, "Hold your phone up near your face, scroll, maybe pretend to call."),
+    ("bite_subtle",   30, "Subtle biting: small, quick nibbles, the way you do it without thinking."),
+]
+EVAL_GAP_S = 5            # transition between scenarios (not recorded)
+EVAL_FIELDS = ["t", "label", "hand", "face", "ratio", "best_finger", "tips_near", "in_lips",
+               "palm_mouth", "palm_chin", "lip_gap", "jaw", "chew", "near", "in_bite", "fired", "fps"]
+PALM_PTS = (0, 5, 9, 13, 17)   # wrist + the 4 knuckles
+
 SPEAKER_CHECK_S = 30    # while idle, check the speaker link this often (reconnect BEFORE a bite, not during)
 
 STREAM_FPS = 10         # max frames/s sent to the browser
@@ -123,6 +150,7 @@ class State:
         self.bite_t = 0.0         # monotonic time the current bite was detected
         self.alerts = 0           # beeps played this run
         self.speaker_ok = None    # None = sound disabled
+        self.label = None         # current eval scenario (None = not recording)
         self.running = True
         self.camera_ready = threading.Event()
 
@@ -147,6 +175,63 @@ def timed(fn, image, ts):
     return res, (time.perf_counter() - t) * 1000
 
 
+def hand_face_features(hand_res, last_face, chin, w, h, thresh):
+    """
+    Extra per-frame numbers for the accuracy study (all divided by face size):
+      tips_near   how many fingertips are within thresh of the mouth
+      in_lips     signed distance of the best fingertip to the lip outline (+ = inside)
+      palm_mouth  closest wrist/knuckle to the mouth  (chin resting: knuckles close)
+      palm_chin   closest wrist/knuckle to the chin
+      best_finger 0=thumb .. 4=pinky, the fingertip closest to the mouth
+    """
+    f = {"tips_near": 0, "in_lips": None, "palm_mouth": None, "palm_chin": None, "best_finger": None}
+    if not last_face or not hand_res.hand_landmarks:
+        return f
+    mouth, scale, lip_pts, _ = last_face
+    hull = cv2.convexHull(np.array(lip_pts, dtype=np.float32))
+    best = None
+    for hand in hand_res.hand_landmarks:
+        for k, i in enumerate(FINGERTIPS):
+            p = px(hand[i], w, h)
+            r = dist(p, mouth) / scale
+            if r < thresh:
+                f["tips_near"] += 1
+            if best is None or r < best:
+                best = r
+                f["best_finger"] = k
+                f["in_lips"] = cv2.pointPolygonTest(hull, (float(p[0]), float(p[1])), True) / scale
+        for i in PALM_PTS:
+            p = px(hand[i], w, h)
+            pm = dist(p, mouth) / scale
+            f["palm_mouth"] = pm if f["palm_mouth"] is None else min(f["palm_mouth"], pm)
+            if chin is not None:
+                pc = dist(p, chin) / scale
+                f["palm_chin"] = pc if f["palm_chin"] is None else min(f["palm_chin"], pc)
+    return f
+
+
+def eval_script():
+    """Walk the user through EVAL_SCRIPT, setting S.label while each scenario runs."""
+    total = sum(d for _, d, _ in EVAL_SCRIPT) + EVAL_GAP_S * len(EVAL_SCRIPT)
+    print(f"\n=== ACCURACY SESSION: {len(EVAL_SCRIPT)} scenarios, about {total // 60} min {total % 60} s ===")
+    for n, (label, secs, what) in enumerate(EVAL_SCRIPT, 1):
+        print(f"\n[{n}/{len(EVAL_SCRIPT)}] NEXT ({EVAL_GAP_S}s): {what}")
+        time.sleep(EVAL_GAP_S)
+        if not S.running:
+            return
+        print(f"    >>> GO: {label.upper()} for {secs}s")
+        with S.lock:
+            S.label = label
+        end = time.monotonic() + secs
+        while S.running and time.monotonic() < end:
+            time.sleep(0.1)
+        with S.lock:
+            S.label = None
+        print("    stop.")
+    print("\n=== SESSION DONE ===")
+    S.running = False
+
+
 def chew_activity(history, since):
     """
     How much the mouth moved recently: the range (max - min) of the lip gap and of
@@ -162,7 +247,7 @@ def chew_activity(history, since):
 
 
 # ---------------------------------------------------------------- vision loop
-def vision_loop(args):
+def vision_loop(args, rec=None):
     cap = cv2.VideoCapture(args.camera, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # USB cams deliver MJPG faster than raw YUYV
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
@@ -173,7 +258,6 @@ def vision_loop(args):
         S.running = False
         cap.release()
         return
-    S.camera_ready.set()
 
     # VIDEO mode: synchronous calls, and MediaPipe tracks landmarks between frames
     # (cheaper than re-detecting the hand/face from scratch every frame).
@@ -193,6 +277,7 @@ def vision_loop(args):
         running_mode=vision.RunningMode.VIDEO,
         num_faces=1,
     ))
+    S.camera_ready.set()   # models loaded too: safe to start the web view / eval prompts
 
     # The face model runs on its own thread, in parallel with the hand model.
     # MediaPipe releases the GIL during inference, so the two use separate CPU
@@ -205,14 +290,17 @@ def vision_loop(args):
     last_near = 0.0          # last time a finger was near (for flicker tolerance)
     last_face = None         # (mouth_pt, scale, lip_pts, time) - a hand over the mouth often hides the face
     mouth_hist = deque()     # (time, lip_gap, jaw) samples, normalized by face size
+    near_hist = deque()      # (time, near) over the last --hold seconds
     frames, fps_t = 0, time.monotonic()
     last_print = 0.0
     last_encode = 0.0
     last_hand_seen = 0.0
     idle_tick = 0
     hand_ms = face_ms = 0.0
+    chin = None              # chin point (px), for the chin-rest feature
 
-    print(f"Watching. hand={args.hand_model} thresh={args.thresh} chew={args.chew} hold={args.hold}s  Ctrl+C to stop.")
+    print(f"Watching. hand={args.hand_model} thresh={args.thresh} chew={args.chew} hold={args.hold}s "
+          f"near-frac={args.near_frac}  Ctrl+C to stop.")
     while S.running:
         ok, frame = cap.read()
         if not ok:
@@ -249,7 +337,9 @@ def vision_loop(args):
         infer_ms = (time.perf_counter() - t_inf) * 1000   # wall time: max(hand, face), not the sum
 
         # --- face: mouth point, face size, mouth opening -----------------
-        if face_res is not None and face_res.face_landmarks:
+        lip_gap = jaw = None
+        face_now = face_res is not None and bool(face_res.face_landmarks)
+        if face_now:
             fl = face_res.face_landmarks[0]
             lip_pts = [px(fl[i], w, h) for i in LIP_IDX]
             mouth = (sum(p[0] for p in lip_pts) / len(lip_pts), sum(p[1] for p in lip_pts) / len(lip_pts))
@@ -258,6 +348,7 @@ def vision_loop(args):
             jaw = dist(px(fl[NOSE_TIP], w, h), px(fl[CHIN], w, h)) / scale
             mouth_hist.append((now, lip_gap, jaw))
             last_face = (mouth, scale, lip_pts, now)
+            chin = px(fl[CHIN], w, h)
         elif face_res is not None and last_face and now - last_face[3] > args.face_memory:
             last_face = None   # face gone too long - stop trusting the old position
         while mouth_hist and now - mouth_hist[0][0] > args.chew_window:
@@ -275,6 +366,12 @@ def vision_loop(args):
                         ratio, best_tip = r, p
 
         near = ratio is not None and ratio < args.thresh
+        # How steadily the finger has been at the mouth. A hand passing by or a
+        # scratch only flickers "near" for a few frames; a bite stays there.
+        near_hist.append((now, near))
+        while now - near_hist[0][0] > args.hold:
+            near_hist.popleft()
+        near_frac = sum(n for _, n in near_hist) / len(near_hist)
         if near:
             last_near = now
             if near_since is None:
@@ -293,8 +390,11 @@ def vision_loop(args):
         chew = chew_activity(mouth_hist, near_since) if near_since is not None else chew_activity(mouth_hist, 0)
         chewing = chew is not None and chew >= args.chew
 
+        fired = False
         if (near_since is not None and not S.in_bite
-                and now - near_since >= args.hold and chewing):
+                and now - near_since >= args.hold and chewing
+                and near and near_frac >= args.near_frac):
+            fired = True
             with S.lock:
                 S.in_bite = True
                 S.bite_t = now
@@ -302,6 +402,27 @@ def vision_loop(args):
                 n = S.count
             print(f"[{datetime.now():%H:%M:%S}] BITE #{n}  (finger at mouth {now - near_since:.1f}s, "
                   f"ratio={ratio if ratio is not None else float('nan'):.2f}, chew={chew:.3f})")
+
+        # --- eval recording: numbers only, never pixels ---------------------
+        if rec is not None:
+            with S.lock:
+                label, in_bite, fps_now = S.label, S.in_bite, S.fps
+            if label:
+                f = hand_face_features(hand_res, last_face, chin, w, h, args.thresh)
+                rec.writerow({
+                    "t": round(now - t0, 3), "label": label,
+                    "hand": int(bool(hand_res.hand_landmarks)), "face": int(face_now),
+                    "ratio": None if ratio is None else round(ratio, 4),
+                    "best_finger": f["best_finger"], "tips_near": f["tips_near"],
+                    "in_lips": None if f["in_lips"] is None else round(f["in_lips"], 4),
+                    "palm_mouth": None if f["palm_mouth"] is None else round(f["palm_mouth"], 4),
+                    "palm_chin": None if f["palm_chin"] is None else round(f["palm_chin"], 4),
+                    "lip_gap": None if lip_gap is None else round(lip_gap, 4),
+                    "jaw": None if jaw is None else round(jaw, 4),
+                    "chew": None if chew is None else round(chew, 4),
+                    "near": int(near), "in_bite": int(in_bite), "fired": int(fired),
+                    "fps": round(fps_now, 1),
+                })
 
         # --- stats -------------------------------------------------------
         frames += 1
@@ -516,16 +637,48 @@ c.textContent=r.count; s.textContent=`fps ${r.fps} · infer ${r.infer_ms}ms · f
     return app
 
 
+# ---------------------------------------------------------------- eval summary
+def print_eval_summary(path):
+    """Per scenario: did the CURRENT rules fire? Bites should, everything else shouldn't."""
+    rows = list(csv.DictReader(open(path)))
+    if not rows:
+        print(f"No rows recorded in {path}")
+        return
+    print(f"\nRecorded {len(rows)} frames -> {path}")
+    print(f"{'scenario':<14}{'frames':>7}{'fps':>6}{'hand%':>7}{'face%':>7}{'near%':>7}{'fired':>7}   verdict")
+    tp = fp = missed = 0
+    for label, *_ in EVAL_SCRIPT:
+        r = [x for x in rows if x["label"] == label]
+        if not r:
+            continue
+        n = len(r)
+        fired = sum(int(x["fired"]) for x in r)
+        pct = lambda k: 100 * sum(int(x[k]) for x in r) / n
+        fps = sum(float(x["fps"]) for x in r) / n
+        if label.startswith("bite"):
+            verdict = "OK (caught)" if fired else "MISSED"
+            tp += fired
+            missed += not fired
+        else:
+            verdict = "OK" if not fired else f"FALSE ALARM x{fired}"
+            fp += fired
+        print(f"{label:<14}{n:>7}{fps:>6.1f}{pct('hand'):>7.0f}{pct('face'):>7.0f}{pct('near'):>7.0f}{fired:>7}   {verdict}")
+    prec = f"{100 * tp / (tp + fp):.0f}%" if tp + fp else "-"
+    print(f"\nAlerts during bites: {tp}   false alarms: {fp}   bite scenarios missed: {missed}   precision: {prec}")
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description="Nail-biting detector prototype")
     ap.add_argument("--camera", type=int, default=0)
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
-    ap.add_argument("--thresh", type=float, default=0.35, help="fingertip-mouth distance / eye-corner distance")
-    ap.add_argument("--chew", type=float, default=0.05, help="min mouth movement (lip gap or jaw range / face size)")
+    ap.add_argument("--thresh", type=float, default=0.30, help="fingertip-mouth distance / eye-corner distance")
+    ap.add_argument("--chew", type=float, default=0.06, help="min mouth movement (lip gap or jaw range / face size)")
     ap.add_argument("--chew-window", type=float, default=1.5, help="seconds of mouth history to look at")
-    ap.add_argument("--hold", type=float, default=0.5, help="seconds finger at mouth before it can count")
+    ap.add_argument("--hold", type=float, default=0.7, help="seconds finger at mouth before it can count")
+    ap.add_argument("--near-frac", type=float, default=0.8,
+                    help="fraction of frames in the last --hold seconds the finger must be near (kills flicker)")
     ap.add_argument("--gap", type=float, default=0.4, help="seconds of dropout tolerated inside one bite")
     ap.add_argument("--face-memory", type=float, default=1.0, help="seconds to remember mouth position when the face is hidden")
     ap.add_argument("--hand-model", choices=("lite", "full"), default="lite",
@@ -534,12 +687,33 @@ def main():
     ap.add_argument("--idle-skip", type=int, default=2, help="when no hand is visible, run the hand model every Nth frame")
     ap.add_argument("--repeat", type=float, default=2.0, help="seconds between beeps while a bite continues")
     ap.add_argument("--no-sound", action="store_true", help="don't beep (count only)")
+    ap.add_argument("--eval", action="store_true", help="guided accuracy session; logs numbers to data/eval/")
+    ap.add_argument("--native-logs", action="store_true", help="show MediaPipe/TFLite C++ log output")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-web", action="store_true", help="terminal only, no debug server")
     ap.add_argument("-q", "--quiet", dest="verbose", action="store_false", help="don't print the stats line every 2s")
     args = ap.parse_args()
 
-    worker = threading.Thread(target=vision_loop, args=(args,), daemon=True)
+    # MediaPipe/TFLite C++ code spams warnings straight to file descriptor 2,
+    # ignoring env vars. Point fd 2 at /dev/null, but give Python its own copy
+    # of the real stderr first, so Python errors and tracebacks still show.
+    if not args.native_logs:
+        py_err = os.dup(2)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 2)
+        os.close(devnull)
+        sys.stderr = os.fdopen(py_err, "w", buffering=1)
+
+    rec = rec_file = rec_path = None
+    if args.eval:
+        args.verbose = False     # keep the terminal readable for the prompts
+        EVAL_DIR.mkdir(parents=True, exist_ok=True)
+        rec_path = EVAL_DIR / f"session_{datetime.now():%Y%m%d_%H%M%S}.csv"
+        rec_file = open(rec_path, "w", newline="")
+        rec = csv.DictWriter(rec_file, fieldnames=EVAL_FIELDS)
+        rec.writeheader()
+
+    worker = threading.Thread(target=vision_loop, args=(args, rec), daemon=True)
     worker.start()
 
     if not args.no_sound:
@@ -554,7 +728,9 @@ def main():
             return
 
     try:
-        if args.no_web:
+        if args.eval:
+            threading.Thread(target=eval_script, daemon=True).start()
+        if args.no_web or args.eval:
             while worker.is_alive():
                 time.sleep(0.5)
         else:
@@ -571,6 +747,9 @@ def main():
         worker.join(timeout=3)
         if not args.no_sound:
             spk.close()
+        if rec_file is not None:
+            rec_file.close()
+            print_eval_summary(rec_path)
         print(f"Stopped. Total bites this run: {S.count}, beeps: {S.alerts}")
 
 
