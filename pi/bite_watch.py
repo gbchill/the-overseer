@@ -62,7 +62,39 @@ class _NoHands:
     hand_landmarks = []
 
 
-EMPTY_HANDS = _NoHands()   # stand-in result for frames where the hand model is skipped
+EMPTY_HANDS = _NoHands()
+
+
+class LiteHands:
+    """
+    Hand tracker using MediaPipe's legacy solutions API with the *lite* models
+    (model_complexity=0). The Tasks HandLandmarker only ships the full model:
+    on a Pi 4 that's ~94 ms/frame vs ~47 ms for lite, with the same detections
+    in a side-by-side test. Exposes the same .detect_for_video() / .hand_landmarks
+    shape as the Tasks API so the rest of the code doesn't care which is used.
+    """
+
+    class _Result:
+        __slots__ = ("hand_landmarks",)
+
+        def __init__(self, hand_landmarks):
+            self.hand_landmarks = hand_landmarks
+
+    def __init__(self, num_hands):
+        self._h = mp.solutions.hands.Hands(
+            static_image_mode=False,   # track between frames (cheap) instead of re-detecting
+            max_num_hands=num_hands,
+            model_complexity=0,        # lite palm + landmark models
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+
+    def detect_for_video(self, image, ts):
+        res = self._h.process(image.numpy_view())
+        return self._Result([list(h.landmark) for h in (res.multi_hand_landmarks or [])])
+
+    def close(self):
+        self._h.close()   # stand-in result for frames where the hand model is skipped
 
 SPEAKER_CHECK_S = 30    # while idle, check the speaker link this often (reconnect BEFORE a bite, not during)
 
@@ -145,14 +177,17 @@ def vision_loop(args):
 
     # VIDEO mode: synchronous calls, and MediaPipe tracks landmarks between frames
     # (cheaper than re-detecting the hand/face from scratch every frame).
-    hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=str(HAND_MODEL)),
-        running_mode=vision.RunningMode.VIDEO,
-        # 1 hand = once found, MediaPipe only *tracks* it and skips the expensive
-        # full-image palm search (~120 ms on a Pi 4). With 2, it keeps searching
-        # for the 2nd hand every frame whenever only one is visible.
-        num_hands=args.hands,
-    ))
+    # 1 hand = once found, MediaPipe only *tracks* it and skips the expensive
+    # full-image palm search. With 2, it keeps searching for the 2nd hand
+    # every frame whenever only one is visible.
+    if args.hand_model == "lite":
+        hands = LiteHands(args.hands)
+    else:
+        hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(HAND_MODEL)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=args.hands,
+        ))
     face = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=str(FACE_MODEL)),
         running_mode=vision.RunningMode.VIDEO,
@@ -177,7 +212,7 @@ def vision_loop(args):
     idle_tick = 0
     hand_ms = face_ms = 0.0
 
-    print(f"Watching. thresh={args.thresh} chew={args.chew} hold={args.hold}s  Ctrl+C to stop.")
+    print(f"Watching. hand={args.hand_model} thresh={args.thresh} chew={args.chew} hold={args.hold}s  Ctrl+C to stop.")
     while S.running:
         ok, frame = cap.read()
         if not ok:
@@ -334,11 +369,12 @@ def alert_loop(args, spk):
                     S.alerts += 1
                 if first:
                     beeped_for = bite_t
-                    print(f"  ALERT  (detect->play {1000 * (now - bite_t):.0f} ms)")
+                    # queued into the live stream; it reaches the speaker within ~0.1 s (ALSA buffer)
+                    print(f"  ALERT  (detect->queued {1000 * (now - bite_t):.0f} ms)")
         elif now - last_check >= SPEAKER_CHECK_S and not spk.is_playing():
             # Idle: verify the link so a reconnect never delays a real alert.
             last_check = now
-            ok = spk.is_connected() or spk.ensure_connected(attempts=1)
+            ok = spk.ensure_connected(attempts=1)   # also restarts the silent stream if it died
             with S.lock:
                 was, S.speaker_ok = S.speaker_ok, ok
             if ok != was:
@@ -492,6 +528,8 @@ def main():
     ap.add_argument("--hold", type=float, default=0.5, help="seconds finger at mouth before it can count")
     ap.add_argument("--gap", type=float, default=0.4, help="seconds of dropout tolerated inside one bite")
     ap.add_argument("--face-memory", type=float, default=1.0, help="seconds to remember mouth position when the face is hidden")
+    ap.add_argument("--hand-model", choices=("lite", "full"), default="lite",
+                    help="lite: ~2x faster hand landmarks (default); full: the Tasks model")
     ap.add_argument("--hands", type=int, default=1, help="max hands to track (1 is much faster on a Pi 4)")
     ap.add_argument("--idle-skip", type=int, default=2, help="when no hand is visible, run the hand model every Nth frame")
     ap.add_argument("--repeat", type=float, default=2.0, help="seconds between beeps while a bite continues")
@@ -507,7 +545,8 @@ def main():
     if not args.no_sound:
         if not ALERT_WAV.exists():
             make_beep()
-        threading.Thread(target=alert_loop, args=(args, Speaker()), daemon=True).start()
+        spk = Speaker()
+        threading.Thread(target=alert_loop, args=(args, spk), daemon=True).start()
 
     # Don't start the web page until the camera works - fail loudly instead.
     while not S.camera_ready.wait(0.2):
@@ -530,6 +569,8 @@ def main():
     finally:
         S.running = False
         worker.join(timeout=3)
+        if not args.no_sound:
+            spk.close()
         print(f"Stopped. Total bites this run: {S.count}, beeps: {S.alerts}")
 
 
