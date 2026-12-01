@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bite_watch.py - nail-biting prototype (v0.2).
+bite_watch.py - nail-biting prototype (v0.3).
 
 What it does:
   webcam -> MediaPipe HandLandmarker + FaceLandmarker
@@ -8,6 +8,7 @@ What it does:
     1. a fingertip is at the mouth   (distance / face size < --thresh)
     2. the mouth is moving           (lips or jaw open/close, "chewing", > --chew)
   Just resting a finger on your lips (thinking pose) does NOT count.
+  On a bite, the Bluetooth speaker beeps, and repeats every --repeat s while it lasts.
 
 What you can see:
   Terminal: FPS, inference latency, finger ratio, chew activity, bite count.
@@ -24,6 +25,7 @@ Run:
   .venv/bin/python pi/bite_watch.py               # defaults
   .venv/bin/python pi/bite_watch.py --chew 0.03   # count with smaller mouth movement
   .venv/bin/python pi/bite_watch.py --no-web      # terminal only
+  .venv/bin/python pi/bite_watch.py --no-sound    # count only, no beeps
 """
 
 import argparse
@@ -32,6 +34,7 @@ import math
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +42,8 @@ import cv2
 import mediapipe as mp
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
+
+from speaker import ALERT_WAV, Speaker, make_beep
 
 MODELS = Path(__file__).resolve().parent / "models"
 HAND_MODEL = MODELS / "hand_landmarker.task"
@@ -58,6 +63,8 @@ class _NoHands:
 
 
 EMPTY_HANDS = _NoHands()   # stand-in result for frames where the hand model is skipped
+
+SPEAKER_CHECK_S = 30    # while idle, check the speaker link this often (reconnect BEFORE a bite, not during)
 
 STREAM_FPS = 10         # max frames/s sent to the browser
 STREAM_SEND_TIMEOUT = 3  # seconds; a viewer that can't take a frame this long is dropped
@@ -81,6 +88,9 @@ class State:
         self.chew = None          # mouth movement over the last window / face size
         self.near = False
         self.in_bite = False
+        self.bite_t = 0.0         # monotonic time the current bite was detected
+        self.alerts = 0           # beeps played this run
+        self.speaker_ok = None    # None = sound disabled
         self.running = True
         self.camera_ready = threading.Event()
 
@@ -96,6 +106,13 @@ def px(lm, w, h):
 
 def dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def timed(fn, image, ts):
+    """Run one detector call and return (result, milliseconds)."""
+    t = time.perf_counter()
+    res = fn(image, ts)
+    return res, (time.perf_counter() - t) * 1000
 
 
 def chew_activity(history, since):
@@ -142,6 +159,11 @@ def vision_loop(args):
         num_faces=1,
     ))
 
+    # The face model runs on its own thread, in parallel with the hand model.
+    # MediaPipe releases the GIL during inference, so the two use separate CPU
+    # cores and a frame costs max(hand, face) instead of hand + face.
+    face_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="face")
+
     t0 = time.monotonic()
     last_ts = -1
     near_since = None        # when the current "finger near mouth" streak started
@@ -172,24 +194,27 @@ def vision_loop(args):
         if ts <= last_ts:      # VIDEO mode requires strictly increasing timestamps
             ts = last_ts + 1
         last_ts = ts
-        # No hand recently? Then the hand model is doing the slow palm search,
-        # so only run it every --idle-skip frames. Hand visible: run every frame.
+        # Hand visible (or seen in the last second): run both models every frame.
+        # No hand: the hand model is doing its slow palm search (~120 ms), so run
+        # it every --idle-skip frames. The face model only rides along on those
+        # frames: with no hand near the mouth we just need to know where the
+        # mouth is, and in parallel it costs nothing extra.
         idle = now - last_hand_seen > 1.0
         idle_tick += 1
-        if not idle or idle_tick % args.idle_skip == 0:
-            hand_res = hands.detect_for_video(image, ts)
+        run_hand = not idle or idle_tick % args.idle_skip == 0
+        run_face = run_hand or last_face is None
+        face_fut = face_pool.submit(timed, face.detect_for_video, image, ts) if run_face else None
+        if run_hand:
+            hand_res, hand_ms = timed(hands.detect_for_video, image, ts)
             if hand_res.hand_landmarks:
                 last_hand_seen = now
         else:
-            hand_res = EMPTY_HANDS
-        hand_ms = (time.perf_counter() - t_inf) * 1000
-        t_face = time.perf_counter()
-        face_res = face.detect_for_video(image, ts)
-        face_ms = (time.perf_counter() - t_face) * 1000
-        infer_ms = (time.perf_counter() - t_inf) * 1000
+            hand_res, hand_ms = EMPTY_HANDS, 0.0
+        face_res, face_ms = face_fut.result() if face_fut else (None, 0.0)
+        infer_ms = (time.perf_counter() - t_inf) * 1000   # wall time: max(hand, face), not the sum
 
         # --- face: mouth point, face size, mouth opening -----------------
-        if face_res.face_landmarks:
+        if face_res is not None and face_res.face_landmarks:
             fl = face_res.face_landmarks[0]
             lip_pts = [px(fl[i], w, h) for i in LIP_IDX]
             mouth = (sum(p[0] for p in lip_pts) / len(lip_pts), sum(p[1] for p in lip_pts) / len(lip_pts))
@@ -198,7 +223,7 @@ def vision_loop(args):
             jaw = dist(px(fl[NOSE_TIP], w, h), px(fl[CHIN], w, h)) / scale
             mouth_hist.append((now, lip_gap, jaw))
             last_face = (mouth, scale, lip_pts, now)
-        elif last_face and now - last_face[3] > args.face_memory:
+        elif face_res is not None and last_face and now - last_face[3] > args.face_memory:
             last_face = None   # face gone too long - stop trusting the old position
         while mouth_hist and now - mouth_hist[0][0] > args.chew_window:
             mouth_hist.popleft()
@@ -237,6 +262,7 @@ def vision_loop(args):
                 and now - near_since >= args.hold and chewing):
             with S.lock:
                 S.in_bite = True
+                S.bite_t = now
                 S.count += 1
                 n = S.count
             print(f"[{datetime.now():%H:%M:%S}] BITE #{n}  (finger at mouth {now - near_since:.1f}s, "
@@ -276,8 +302,48 @@ def vision_loop(args):
         del frame, rgb, image                # discard the frame
 
     cap.release()
+    face_pool.shutdown(wait=True)
     hands.close()
     face.close()
+
+
+# ---------------------------------------------------------------- alert loop
+def alert_loop(args, spk):
+    """
+    Own thread, so Bluetooth (connects can block for seconds) never stalls the camera.
+    Polls S.in_bite every 20 ms: beep at bite start, then every --repeat s while it lasts.
+    """
+    ok = spk.ensure_connected()
+    with S.lock:
+        S.speaker_ok = ok
+    print("Speaker connected." if ok else "WARNING: speaker not connected - will keep retrying.")
+
+    last_beep = 0.0
+    last_check = time.monotonic()
+    beeped_for = None            # bite_t of the bite we already beeped for
+    while S.running:
+        now = time.monotonic()
+        with S.lock:
+            in_bite, bite_t = S.in_bite, S.bite_t
+
+        if in_bite:
+            first = beeped_for != bite_t
+            if (first or now - last_beep >= args.repeat) and spk.play():
+                last_beep = now
+                with S.lock:
+                    S.alerts += 1
+                if first:
+                    beeped_for = bite_t
+                    print(f"  ALERT  (detect->play {1000 * (now - bite_t):.0f} ms)")
+        elif now - last_check >= SPEAKER_CHECK_S and not spk.is_playing():
+            # Idle: verify the link so a reconnect never delays a real alert.
+            last_check = now
+            ok = spk.is_connected() or spk.ensure_connected(attempts=1)
+            with S.lock:
+                was, S.speaker_ok = S.speaker_ok, ok
+            if ok != was:
+                print("Speaker reconnected." if ok else "WARNING: speaker disconnected.")
+        time.sleep(0.02)
 
 
 def draw(frame, hand_res, last_face, best_tip, ratio, near, chew, chewing, args):
@@ -305,7 +371,8 @@ def draw(frame, hand_res, last_face, best_tip, ratio, near, chew, chewing, args)
             cv2.line(frame, m, (int(best_tip[0]), int(best_tip[1])), color, 2)
 
     with S.lock:
-        txt = f"FPS {S.fps:4.1f}  infer {S.infer_ms:4.0f}ms (hand {S.hand_ms:3.0f} face {S.face_ms:3.0f})  bites {S.count}"
+        spk = {None: "off", True: "ok", False: "DOWN"}[S.speaker_ok]
+        txt = f"FPS {S.fps:4.1f}  infer {S.infer_ms:4.0f}ms  bites {S.count}  spk {spk}"
         state = "BITE" if S.in_bite else ("finger + chewing" if near and chewing else "finger, no chewing" if near else "")
     cv2.rectangle(frame, (0, 0), (w, 48), (0, 0, 0), -1)
     cv2.putText(frame, txt, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, white, 1)
@@ -406,6 +473,7 @@ c.textContent=r.count; s.textContent=`fps ${r.fps} · infer ${r.infer_ms}ms · f
                 "ratio": None if S.ratio is None else round(S.ratio, 2),
                 "chew": None if S.chew is None else round(S.chew, 3),
                 "near": S.near, "in_bite": S.in_bite, "viewers": S.viewers,
+                "alerts": S.alerts, "speaker_ok": S.speaker_ok,
             }
 
     app.mount("/stream", stream_app)
@@ -421,11 +489,13 @@ def main():
     ap.add_argument("--thresh", type=float, default=0.35, help="fingertip-mouth distance / eye-corner distance")
     ap.add_argument("--chew", type=float, default=0.05, help="min mouth movement (lip gap or jaw range / face size)")
     ap.add_argument("--chew-window", type=float, default=1.5, help="seconds of mouth history to look at")
-    ap.add_argument("--hold", type=float, default=1.0, help="seconds finger at mouth before it can count")
+    ap.add_argument("--hold", type=float, default=0.5, help="seconds finger at mouth before it can count")
     ap.add_argument("--gap", type=float, default=0.4, help="seconds of dropout tolerated inside one bite")
     ap.add_argument("--face-memory", type=float, default=1.0, help="seconds to remember mouth position when the face is hidden")
     ap.add_argument("--hands", type=int, default=1, help="max hands to track (1 is much faster on a Pi 4)")
     ap.add_argument("--idle-skip", type=int, default=2, help="when no hand is visible, run the hand model every Nth frame")
+    ap.add_argument("--repeat", type=float, default=2.0, help="seconds between beeps while a bite continues")
+    ap.add_argument("--no-sound", action="store_true", help="don't beep (count only)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-web", action="store_true", help="terminal only, no debug server")
     ap.add_argument("-q", "--quiet", dest="verbose", action="store_false", help="don't print the stats line every 2s")
@@ -433,6 +503,11 @@ def main():
 
     worker = threading.Thread(target=vision_loop, args=(args,), daemon=True)
     worker.start()
+
+    if not args.no_sound:
+        if not ALERT_WAV.exists():
+            make_beep()
+        threading.Thread(target=alert_loop, args=(args, Speaker()), daemon=True).start()
 
     # Don't start the web page until the camera works - fail loudly instead.
     while not S.camera_ready.wait(0.2):
@@ -455,7 +530,7 @@ def main():
     finally:
         S.running = False
         worker.join(timeout=3)
-        print(f"Stopped. Total bites this run: {S.count}")
+        print(f"Stopped. Total bites this run: {S.count}, beeps: {S.alerts}")
 
 
 if __name__ == "__main__":

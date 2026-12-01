@@ -12,7 +12,9 @@ def alarm_loop():
     camera_ready.wait()
     plays = 0
     while not face_detected.is_set():
-        proc = subprocess.Popen(['pw-play', '/home/george/the-overseer/pi/audio/alarm_time.wav'])
+        proc = subprocess.Popen(['aplay', '-q', '-D', 'bluealsa:DEV=88:92:CC:C4:AF:53,PROFILE=a2dp',
+                                 '/home/george/the-overseer/pi/audio/alarm_time.wav'],
+                                stderr=subprocess.DEVNULL)
         plays+=1
         while not face_detected.is_set() and proc.poll() is None:
             time.sleep(0.1)
