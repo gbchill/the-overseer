@@ -551,9 +551,10 @@ def vision_loop(args, rec=None, log=None):
             with S.lock:
                 S.fps = fps
         with S.lock:
-            S.infer_ms = infer_ms
-            S.hand_ms = hand_ms
-            S.face_ms = face_ms
+            if run_hand or run_face:   # skipped idle frames would show a misleading ~1 ms
+                S.infer_ms = infer_ms
+                S.hand_ms = hand_ms
+                S.face_ms = face_ms
             S.ratio = ratio
             S.chew = chew
             S.near = near

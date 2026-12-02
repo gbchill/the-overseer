@@ -2,6 +2,12 @@
 
 A Raspberry Pi that watches my desk and beeps at me when I bite my nails.
 
+<p align="center">
+  <img src="docs/demo.gif" alt="Debug view: a hand near the face is tracked, the bite-zone ring fills while a fingertip stays at the mouth, then the view turns red and the bite counter goes to 1" width="760">
+  <br>
+  <sub>Staged demo, recorded from the local debug view. A hand near the face is tracked but ignored; a fingertip held at the mouth while chewing fills the hold ring and fires an alert.</sub>
+</p>
+
 I bite my nails when I'm locked into deep work, usually without noticing. Habit-reversal research says the first step to breaking a habit like this is *awareness*: noticing every time it happens. So I built a device that notices for me. A webcam feeds a computer-vision pipeline running entirely on a Raspberry Pi 4; when a fingertip stays at my mouth while my jaw is moving, a Bluetooth speaker beeps within about a second, and the event is logged so I can see patterns over weeks.
 
 It runs 24/7 as a hardened systemd service. No frame ever touches the disk or the network.
