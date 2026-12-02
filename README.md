@@ -51,7 +51,7 @@ Tuning a detector by watching it live is guesswork, so I built an offline loop:
 - `bite_watch.py --eval` walks through 11 scripted scenarios (real bites, chin resting, drinking, scratching, glasses, hands passing the face) and records per-frame *numbers*: landmark distances, mouth motion, timestamps. No images are recorded.
 - `eval_replay.py` re-scores those recordings under different thresholds, with `--grid` to search the parameter space. Parameters were tuned on one session and checked on a second, unseen one.
 
-Requiring the finger to be near in 80% of the window (not just at its start and end) cut false alarms on the first session from 16 to 6 without missing any real bites. On the held-out session, the final rule had none.
+Requiring the finger to be near in 80% of the window cut false alarms on the first session from 16 to 6 without missing any real bites. On the held-out session, the final rule had none.
 
 ## Privacy and security
 
