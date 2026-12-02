@@ -2,7 +2,7 @@
 
 Personal accountability system on a Raspberry Pi. The current focus (v1, started Nov 30 2026) is a **desk habit breaker**: catch nail biting (and, secondarily, phone pickups) at my desk in real time, play an alert, and log events so I can see patterns. Full spec: `docs/problem-statement.md`.
 
-Earlier Overseer features (6:30 AM alarm cron, WiFi monitor) already exist on this Pi. Don't break them.
+Earlier Overseer features (morning alarm, WiFi monitor) already exist on this Pi. Don't break them.
 
 ## Hardware
 - Raspberry Pi 4 Model B (8GB), Raspberry Pi OS (Bookworm/Trixie), boots to CLI (no desktop)
@@ -54,10 +54,10 @@ Done so far (prototype in `pi/bite_watch.py`):
 - **Logging:** `pi/eventlog.py` (SQLite, one writer thread). Events carry a `session_id`; a session = a stretch at the desk (face seen, ends after `--away 300` s without one), `end_time` refreshed every minute. Times are UTC ISO 8601. `confidence` is a 0..1 heuristic (finger steadiness + chew strength), not a probability. Summary: `eventlog.py --db <path>`.
 - **Modes:** `--mode active` (default, beeps) / `--mode baseline` (log only, speaker untouched).
 - **Service:** `overseer-bite-watch.service`, installed/updated by `deploy/install.sh` (re-run after every code change). Runs as system user `overseer` (groups video, audio) from `/opt/overseer` (copied Python 3.12 + venv from `requirements.lock` + copy of `pi/`), DB at `/var/lib/overseer/overseer.db`. Type=notify + watchdog, Restart=always, no IP sockets (IPAddressDeny=any), `--no-web`. Currently `--mode active` (baseline week skipped by choice on Dec 1 2026, so there's no pre-alert baseline; compare the first active week against later weeks instead). Stop it before dev/eval runs (it holds the camera).
+- **Morning alarm:** `overseer-morning-alarm.timer` fires daily at 08:00 and starts `overseer-morning-alarm.service` (`pi/face_monitor.py`: plays `alarm_time.wav` until a face is seen, max 2 plays). That unit has `Conflicts=` the bite watcher (stops it to free the camera) and `OnSuccess=`/`OnFailure=` restarts it. Same user and hardening. Note: if you've stopped the watcher for dev, the 08:00 alarm will start it again afterwards. Test: `sudo systemctl start overseer-morning-alarm.service`.
 
 Next step:
-1. The 09:00 `face_monitor.py` cron alarm is **paused** (commented out in george's crontab, Dec 1 2026) because the service holds the camera. Fix later, e.g. a systemd timer + unit with `Conflicts=overseer-bite-watch.service`.
-2. Collect a week of real data, then the dashboard. Phone detection and the Desk Sentinel arm (`docs/ideas.md`) come after.
+1. Collect a week of real data, then the dashboard. Phone detection and the Desk Sentinel arm (`docs/ideas.md`) come after.
 
 Open question: in eval session 2, the chin-rest and hands-around scenarios showed a hand in only ~1% of frames. Check whether the hand model misses a hand resting on the chin, because baseline counts could miss bites if it does.
 

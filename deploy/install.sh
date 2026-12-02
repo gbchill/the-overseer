@@ -64,12 +64,18 @@ done
 
 echo "== systemd unit"
 sudo install -m 644 "$REPO/deploy/$UNIT" "/etc/systemd/system/$UNIT"
+for f in overseer-morning-alarm.service overseer-morning-alarm.timer; do
+    sudo install -m 644 "$REPO/deploy/$f" "/etc/systemd/system/$f"
+done
 sudo systemctl daemon-reload
 sudo systemctl enable "$UNIT" >/dev/null
 sudo systemctl restart "$UNIT"
+# Morning alarm: only the timer is enabled; it starts the alarm service at 08:00.
+sudo systemctl enable --now overseer-morning-alarm.timer >/dev/null
 
 sleep 3
 systemctl --no-pager --lines=15 status "$UNIT" || true
+systemctl --no-pager list-timers overseer-morning-alarm.timer || true
 echo
 echo "Logs:    journalctl -u $UNIT -f"
 echo "Summary: $OPT/venv/bin/python $OPT/app/eventlog.py --db /var/lib/overseer/overseer.db"

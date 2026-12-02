@@ -1,0 +1,49 @@
+# The Overseer - morning alarm (plays until a face is seen, max 2 plays).
+# Started by overseer-morning-alarm.timer at 08:00. Installed by deploy/install.sh.
+#
+# The bite watcher holds the camera, so starting this unit stops it (Conflicts=,
+# and After= makes the alarm wait until the camera is released). Whether the alarm
+# succeeds or fails, OnSuccess=/OnFailure= start the watcher again.
+#
+# Test now:  sudo systemctl start overseer-morning-alarm.service
+# Logs:      journalctl -u overseer-morning-alarm
+
+[Unit]
+Description=The Overseer - morning alarm
+Conflicts=overseer-bite-watch.service
+After=overseer-bite-watch.service bluetooth.service bluealsa.service
+Wants=bluetooth.service bluealsa.service
+OnSuccess=overseer-bite-watch.service
+OnFailure=overseer-bite-watch.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/overseer/venv/bin/python /opt/overseer/app/face_monitor.py
+WorkingDirectory=/opt/overseer/app
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# A hung camera must not keep the watcher off: kill after 5 min (OnFailure restarts it).
+TimeoutStartSec=5min
+
+# Same user and hardening as overseer-bite-watch.service.
+User=overseer
+Group=overseer
+SupplementaryGroups=video audio
+UMask=0027
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_BLUETOOTH
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
