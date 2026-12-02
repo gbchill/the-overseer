@@ -45,10 +45,10 @@ All three thresholds are command-line flags, tuned against recorded sessions (se
 | Mouth-to-beep latency | < 1.5 s | ~1.2–1.3 s |
 | Frame rate (Pi 4 CPU) | real-time | ~12 FPS with a hand in view |
 | Held-out eval session | | 3/3 bites caught, 0 false alarms across 11 scenarios |
-| Precision / recall on real use | ≥ 90% / ≥ 85% | being measured |
+| Precision / recall on real use | ≥ 90% / ≥ 85% | being measured (tagging started Dec 2026) |
 | Bite reduction after 6 weeks | ≥ 50% | started Dec 2026 |
 
-The eval session is small. Real-world precision is the next thing I'm measuring.
+The eval session is small. Real-world precision and recall are being measured now: two terminal commands, `wrong` (a beep that wasn't a bite) and `missed` (a bite that didn't beep), label events as they happen, and the daily summary reports precision and recall from those tags.
 
 ## Evaluation
 
@@ -106,11 +106,12 @@ uv venv -p 3.12 .venv && uv pip install -r requirements.txt
 .venv/bin/python pi/bite_watch.py --mode baseline   # try it: log only, no beeps
 deploy/install.sh                                   # install as a service
 .venv/bin/python pi/eventlog.py --db /var/lib/overseer/overseer.db   # daily summary
+wrong     # right after a beep that wasn't a bite: tag it as a false alarm
+missed    # right after a bite that didn't beep: record the miss
 ```
 
 ## Roadmap
 
-- **False-alarm tagging** to measure real-world precision
 - **Dashboard**: a small FastAPI app on the LAN, password-protected, showing bites per desk-hour over time
 - **Phone detection**: a lightweight object detector logging phone pickups as a separate event type
 - **Desk Sentinel**: a physical interruption using an SO-ARM101 robot arm ([ideas](docs/ideas.md))

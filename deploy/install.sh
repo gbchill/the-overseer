@@ -62,6 +62,11 @@ done
 # Precompile once here: the service can't write .pyc files into /opt.
 "$OPT/venv/bin/python" -m compileall -q "$OPT/app"
 
+echo "== labeling commands (wrong, missed)"
+for c in wrong missed; do
+    sudo install -m 755 "$REPO/deploy/bin/$c" "/usr/local/bin/$c"
+done
+
 echo "== systemd unit"
 sudo install -m 644 "$REPO/deploy/$UNIT" "/etc/systemd/system/$UNIT"
 for f in overseer-morning-alarm.service overseer-morning-alarm.timer; do

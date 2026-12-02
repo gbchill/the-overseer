@@ -1,0 +1,5 @@
+#!/bin/bash
+# `missed` - see pi/eventlog.py. Installed to /usr/local/bin by deploy/install.sh.
+# Runs as the service user because it owns the event DB (/var/lib/overseer is 0750).
+exec sudo -u overseer /opt/overseer/venv/bin/python /opt/overseer/app/eventlog.py \
+    --db /var/lib/overseer/overseer.db missed "$@"
