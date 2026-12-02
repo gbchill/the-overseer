@@ -78,6 +78,9 @@ UPPER_LIP_INNER, LOWER_LIP_INNER = 13, 14   # lip gap  -> lips moving
 NOSE_TIP, CHIN = 1, 152                     # nose-chin -> jaw moving (often still visible when fingers cover the lips)
 LIP_IDX = sorted({i for c in vision.FaceLandmarksConnections.FACE_LANDMARKS_LIPS for i in (c.start, c.end)})
 HAND_CONNECTIONS = [(c.start, c.end) for c in vision.HandLandmarksConnections.HAND_CONNECTIONS]
+# lip outline as index pairs into lip_pts (which is ordered like LIP_IDX), for drawing
+LIP_EDGES = [(LIP_IDX.index(c.start), LIP_IDX.index(c.end))
+             for c in vision.FaceLandmarksConnections.FACE_LANDMARKS_LIPS]
 
 class _NoHands:
     hand_landmarks = []
@@ -164,6 +167,9 @@ class State:
         self.ratio = None         # fingertip-mouth distance / face size
         self.chew = None          # mouth movement over the last window / face size
         self.near = False
+        self.hold = 0.0           # 0..1: how far the finger-at-mouth streak is toward --hold
+        self.thresh = 0.0         # --thresh / --chew, for the debug page's meters
+        self.chew_thresh = 0.0
         self.in_bite = False
         self.bite_t = 0.0         # monotonic time the current bite was detected
         self.event_key = None     # event-log key of the current bite (for alert_fired)
@@ -339,6 +345,8 @@ def vision_loop(args, rec=None, log=None):
         running_mode=vision.RunningMode.VIDEO,
         num_faces=1,
     ))
+    with S.lock:
+        S.thresh, S.chew_thresh = args.thresh, args.chew
     S.camera_ready.set()   # models loaded too: safe to start the web view / eval prompts
     sd_notify("READY=1")
 
@@ -549,6 +557,8 @@ def vision_loop(args, rec=None, log=None):
             S.ratio = ratio
             S.chew = chew
             S.near = near
+            hold = min(1.0, (now - near_since) / args.hold) if near_since is not None and near else 0.0
+            S.hold = hold
             watching = S.viewers > 0
         if args.verbose and now - last_print >= 2.0:
             last_print = now
@@ -561,7 +571,7 @@ def vision_loop(args, rec=None, log=None):
         # JPEG encoding costs CPU; skipping it gives the detector more FPS.
         if watching and now - last_encode >= 1.0 / STREAM_FPS:
             last_encode = now
-            draw(frame, hand_res, last_face, best_tip, ratio, near, chew, chewing, args)
+            draw(frame, hand_res, last_face, best_tip, ratio, near, chewing, hold, args)
             ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
             if ok:
                 with S.lock:
@@ -622,42 +632,53 @@ def alert_loop(args, spk, log=None):
         time.sleep(0.02)
 
 
-def draw(frame, hand_res, last_face, best_tip, ratio, near, chew, chewing, args):
+def draw(frame, hand_res, last_face, best_tip, ratio, near, chewing, hold, args):
+    """Overlay for the debug view only (never runs when nobody is watching). Colors are BGR."""
     h, w = frame.shape[:2]
-    green, red, yellow, white, orange = (0, 200, 0), (0, 0, 255), (0, 220, 255), (255, 255, 255), (0, 140, 255)
+    AA = cv2.LINE_AA
+    teal, amber, red = (200, 220, 60), (40, 180, 255), (80, 60, 255)
+    bone, white = (225, 225, 225), (255, 255, 255)
+    with S.lock:
+        in_bite = S.in_bite
+    color = red if (in_bite or (near and chewing)) else amber if near else teal
+
+    # Slightly darken the camera image so the overlay pops.
+    cv2.convertScaleAbs(frame, frame, alpha=0.8, beta=0)
 
     for hand in hand_res.hand_landmarks:
         pts = [tuple(int(v) for v in px(lm, w, h)) for lm in hand]
         for a, b in HAND_CONNECTIONS:
-            cv2.line(frame, pts[a], pts[b], (200, 200, 200), 1)
+            cv2.line(frame, pts[a], pts[b], bone, 2, AA)
+        for i, p in enumerate(pts):
+            if i not in FINGERTIPS:
+                cv2.circle(frame, p, 3, white, -1, AA)
         for i in FINGERTIPS:
-            cv2.circle(frame, pts[i], 5, yellow, -1)
+            cv2.circle(frame, pts[i], 7, color, -1, AA)
+            cv2.circle(frame, pts[i], 7, white, 1, AA)
 
-    # green = nothing, orange = finger at mouth but not chewing, red = finger + chewing
-    color = red if (near and chewing) else orange if near else green
     if last_face:
         mouth, scale, lip_pts, _ = last_face
-        for p in lip_pts:
-            cv2.circle(frame, (int(p[0]), int(p[1])), 1, white, -1)
+        lp = [(int(x), int(y)) for x, y in lip_pts]
+        for a, b in LIP_EDGES:
+            cv2.line(frame, lp[a], lp[b], color, 1, AA)
         m = (int(mouth[0]), int(mouth[1]))
-        # the "bite zone": a circle of radius thresh * face size around the mouth
-        cv2.circle(frame, m, int(args.thresh * scale), color, 1)
-        cv2.circle(frame, m, 4, color, -1)
+        r = max(int(args.thresh * scale), 8)
+        # bite zone: thin ring, plus an arc that fills as the finger stays (the --hold timer)
+        cv2.circle(frame, m, r, color, 1, AA)
+        if hold > 0:
+            cv2.ellipse(frame, m, (r + 6, r + 6), -90, 0, 360 * hold, color, 3, AA)
         if best_tip:
-            cv2.line(frame, m, (int(best_tip[0]), int(best_tip[1])), color, 2)
+            t = (int(best_tip[0]), int(best_tip[1]))
+            cv2.line(frame, m, t, color, 2, AA)
+            if ratio is not None:
+                label = f"{ratio:.2f}"
+                (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+                x, y = t[0] + 12, t[1] - 10
+                cv2.rectangle(frame, (x - 4, y - th - 4), (x + tw + 4, y + 4), (20, 20, 20), -1)
+                cv2.putText(frame, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, AA)
 
-    with S.lock:
-        spk = {None: "off", True: "ok", False: "DOWN"}[S.speaker_ok]
-        txt = f"FPS {S.fps:4.1f}  infer {S.infer_ms:4.0f}ms  bites {S.count}  spk {spk}"
-        state = "BITE" if S.in_bite else ("finger + chewing" if near and chewing else "finger, no chewing" if near else "")
-    cv2.rectangle(frame, (0, 0), (w, 48), (0, 0, 0), -1)
-    cv2.putText(frame, txt, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, white, 1)
-    r = f"{ratio:.2f}" if ratio is not None else "-"
-    c = f"{chew:.3f}" if chew is not None else "-"
-    cv2.putText(frame, f"finger {r} / {args.thresh}    chew {c} / {args.chew}", (8, 42),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, white, 1)
-    if state:
-        cv2.putText(frame, state, (8, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
+    if in_bite:
+        cv2.rectangle(frame, (0, 0), (w - 1, h - 1), red, 8)
 
 
 # ---------------------------------------------------------------- web (debug only)
@@ -725,15 +746,112 @@ def make_app():
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
-    page = """<!doctype html><meta charset=utf-8><title>Overseer debug</title>
-<style>body{background:#111;color:#eee;font:16px system-ui;margin:16px}img{max-width:100%;border:1px solid #333}
-#c{font-size:48px;font-weight:700}</style>
-<h3>The Overseer &mdash; debug view (localhost only)</h3>
-<div>Bites: <span id=c>0</span> &nbsp; <span id=s></span></div>
-<img src="/stream/">
+    page = """<!doctype html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>The Overseer</title>
+<style>
+:root{--bg:#0b0d10;--panel:#14171c;--line:#232831;--text:#e8eaed;--dim:#8a919c;
+  --teal:#3cdcc8;--amber:#ffb428;--red:#ff3c50;--state:var(--teal)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+  font:15px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:28px}
+header{display:flex;align-items:baseline;gap:14px;margin-bottom:22px}
+h1{margin:0;font-size:20px;letter-spacing:.18em;font-weight:700}
+.sub{color:var(--dim);font-size:13px}
+.live{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--dim);font-size:12px;
+  letter-spacing:.12em;text-transform:uppercase}
+.live i{width:8px;height:8px;border-radius:50%;background:var(--teal);box-shadow:0 0 10px var(--teal);
+  animation:pulse 1.6s infinite}
+@keyframes pulse{50%{opacity:.35}}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:20px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.video{position:relative;border-radius:14px;overflow:hidden;background:#000;
+  border:1px solid var(--line);box-shadow:0 0 0 1px transparent;transition:box-shadow .25s,border-color .25s}
+.video img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover}
+body.bite .video{border-color:var(--red);box-shadow:0 0 0 3px var(--red),0 0 40px rgba(255,60,80,.35)}
+.pill{position:absolute;left:14px;top:14px;padding:6px 12px;border-radius:999px;font-size:12px;
+  font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#0b0d10;background:var(--state);
+  transition:background .2s}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+.side{display:flex;flex-direction:column;gap:16px}
+.k{color:var(--dim);font-size:11px;letter-spacing:.14em;text-transform:uppercase}
+.count{font-size:72px;font-weight:800;line-height:1;margin-top:8px;font-variant-numeric:tabular-nums;
+  transition:color .3s}
+.count.flash{color:var(--red);animation:pop .5s}
+@keyframes pop{30%{transform:scale(1.15)}}
+.meter{margin-top:14px}
+.meter .row{display:flex;justify-content:space-between;font-size:13px;margin-bottom:6px}
+.meter .v{font-variant-numeric:tabular-nums;color:var(--dim)}
+.bar{position:relative;height:8px;border-radius:99px;background:#1e232b;overflow:hidden}
+.bar b{position:absolute;inset:0 auto 0 0;width:0;border-radius:99px;background:var(--teal);
+  transition:width .15s,background .2s}
+.bar s{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--text);opacity:.6}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center}
+.stats div{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums}
+.stats span{display:block;color:var(--dim);font-size:10px;letter-spacing:.12em;text-transform:uppercase;font-weight:400}
+footer{margin-top:18px;color:var(--dim);font-size:12px;text-align:center}
+</style>
+<div class=wrap>
+<header><h1>THE OVERSEER</h1><span class=sub>on-device nail-biting detection &middot; Raspberry Pi 4</span>
+<span class=live><i></i>live</span></header>
+<div class=grid>
+  <div class=video><img src="/stream/" alt="annotated camera view"><div class=pill id=pill>watching</div></div>
+  <div class=side>
+    <div class=panel><div class=k>bites this session</div><div class=count id=count>0</div></div>
+    <div class=panel>
+      <div class=k>detector</div>
+      <div class=meter><div class=row><span>Finger &rarr; mouth</span><span class=v id=rv>&ndash;</span></div>
+        <div class=bar><b id=rb></b><s id=rs></s></div></div>
+      <div class=meter><div class=row><span>Mouth movement</span><span class=v id=cv>&ndash;</span></div>
+        <div class=bar><b id=cb></b><s id=cs></s></div></div>
+      <div class=meter><div class=row><span>Hold</span><span class=v id=hv>&ndash;</span></div>
+        <div class=bar><b id=hb></b></div></div>
+    </div>
+    <div class="panel stats">
+      <div id=fps>&ndash;<span>fps</span></div>
+      <div id=ms>&ndash;<span>ms / frame</span></div>
+      <div id=spk>&ndash;<span>speaker</span></div>
+    </div>
+  </div>
+</div>
+<footer>Frames are processed in memory and never stored. This view is only reachable from the Pi itself.</footer>
+</div>
 <script>
-setInterval(async()=>{try{const r=await (await fetch('/stats')).json();
-c.textContent=r.count; s.textContent=`fps ${r.fps} · infer ${r.infer_ms}ms · finger ${r.ratio ?? '-'} · chew ${r.chew ?? '-'}`;}catch(e){}},500);
+const $=id=>document.getElementById(id), css=document.documentElement.style;
+const clamp=x=>Math.max(0,Math.min(1,x));
+let last=null;
+function stat(el,v,unit){el.firstChild.nodeValue=v;}
+async function tick(){
+  try{
+    const r=await (await fetch('/stats')).json();
+    const chewing=r.chew!=null&&r.chew>=r.chew_thresh;
+    const state=r.in_bite?'bite':r.near?(chewing?'bite':'near'):'idle';
+    css.setProperty('--state',state==='bite'?'var(--red)':state==='near'?'var(--amber)':'var(--teal)');
+    document.body.classList.toggle('bite',r.in_bite);
+    $('pill').textContent=r.in_bite?'bite detected':r.near?'finger at mouth':'watching';
+    // finger: full bar = touching the mouth; marker = threshold. Scale: 3x the threshold.
+    const R=3*r.thresh;
+    $('rb').style.width=(r.ratio==null?0:100*clamp(1-r.ratio/R))+'%';
+    $('rs').style.left=100*(1-r.thresh/R)+'%';
+    $('rv').textContent=r.ratio==null?'no hand':r.ratio.toFixed(2)+' / '+r.thresh;
+    $('rb').style.background=r.near?'var(--state)':'var(--teal)';
+    const C=2*r.chew_thresh;
+    $('cb').style.width=(r.chew==null?0:100*clamp(r.chew/C))+'%';
+    $('cs').style.left='50%';
+    $('cv').textContent=r.chew==null?'no face':r.chew.toFixed(3)+' / '+r.chew_thresh;
+    $('cb').style.background=chewing?'var(--amber)':'var(--teal)';
+    $('hb').style.width=100*r.hold+'%';
+    $('hb').style.background='var(--state)';
+    $('hv').textContent=Math.round(100*r.hold)+'%';
+    stat($('fps'),r.fps.toFixed(1)); stat($('ms'),Math.round(r.infer_ms));
+    stat($('spk'),r.speaker_ok==null?'off':r.speaker_ok?'ok':'down');
+    const c=$('count');
+    if(last!==null&&r.count>last){c.classList.remove('flash');void c.offsetWidth;c.classList.add('flash');}
+    last=r.count; c.textContent=r.count;
+  }catch(e){}
+}
+setInterval(tick,150); tick();
 </script>"""
 
     @app.get("/", response_class=HTMLResponse)
@@ -749,6 +867,7 @@ c.textContent=r.count; s.textContent=`fps ${r.fps} · infer ${r.infer_ms}ms · f
                 "ratio": None if S.ratio is None else round(S.ratio, 2),
                 "chew": None if S.chew is None else round(S.chew, 3),
                 "near": S.near, "in_bite": S.in_bite, "viewers": S.viewers,
+                "hold": round(S.hold, 2), "thresh": S.thresh, "chew_thresh": S.chew_thresh,
                 "alerts": S.alerts, "speaker_ok": S.speaker_ok,
             }
 
