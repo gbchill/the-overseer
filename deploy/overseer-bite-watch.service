@@ -1,0 +1,70 @@
+# The Overseer - nail-biting detector, as a hardened systemd service.
+# Installed by deploy/install.sh (don't edit the copy in /etc/systemd/system).
+#
+#   systemctl status overseer-bite-watch
+#   journalctl -u overseer-bite-watch -f
+#
+# Switch active <-> baseline: change --mode below, then run deploy/install.sh again.
+
+[Unit]
+Description=The Overseer - desk habit breaker (nail-biting detector)
+Documentation=file:///home/george/the-overseer/docs/problem-statement.md
+# Bluetooth is only used in active mode; ordering after it is harmless in baseline.
+Wants=bluetooth.service bluealsa.service
+After=bluetooth.service bluealsa.service time-sync.target
+# Never give up restarting (default: stop after 5 failures in 10 s).
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/opt/overseer/venv/bin/python /opt/overseer/app/bite_watch.py \
+    --mode active --no-web --quiet --db /var/lib/overseer/overseer.db
+WorkingDirectory=/opt/overseer/app
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MPLCONFIGDIR=/tmp
+
+Restart=always
+RestartSec=10
+TimeoutStartSec=120
+TimeoutStopSec=15
+# The camera loop pings every 5 s; if it hangs for 60 s systemd kills and restarts it.
+WatchdogSec=60
+
+# --- who it runs as: a dedicated non-admin system user ---------------------
+# Not george: george is in sudo/adm and owns ~/.ssh. A bug in this process
+# should not be able to touch either. video = camera, audio = BlueALSA.
+User=overseer
+Group=overseer
+SupplementaryGroups=video audio
+
+# --- where it can write: only /var/lib/overseer (the event DB) -------------
+StateDirectory=overseer
+StateDirectoryMode=0750
+UMask=0027
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+# --- network: none. No IP sockets at all, not even localhost -----------------
+# So even a mistaken --web flag can't expose the camera. Bluetooth/BlueALSA
+# go over D-Bus (AF_UNIX), not IP.
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_BLUETOOTH
+
+# --- general hardening --------------------------------------------------------
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

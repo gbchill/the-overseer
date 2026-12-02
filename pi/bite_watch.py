@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bite_watch.py - nail-biting prototype (v0.3).
+bite_watch.py - nail-biting detector (v0.4).
 
 What it does:
   webcam -> MediaPipe HandLandmarker + FaceLandmarker
@@ -11,6 +11,15 @@ What it does:
     3. the mouth is moving           (lips or jaw open/close, "chewing", > --chew)
   Just resting a finger on your lips (thinking pose) does NOT count.
   On a bite, the Bluetooth speaker beeps, and repeats every --repeat s while it lasts.
+
+Modes:
+  --mode active    (default) log + beep
+  --mode baseline  log only, no beep, the speaker is not touched (for the baseline week)
+
+Logging (SQLite, see eventlog.py): every bite -> `events`; every stretch at the
+desk (face seen, ends after --away s with no face) -> `sessions`.
+Dev runs write to data/overseer.db; the systemd service writes to
+/var/lib/overseer/overseer.db. --eval doesn't log to the DB.
 
 What you can see:
   Terminal: FPS, inference latency, finger ratio, chew activity, bite count.
@@ -29,6 +38,7 @@ Run:
   .venv/bin/python pi/bite_watch.py --no-web      # terminal only
   .venv/bin/python pi/bite_watch.py --no-sound    # count only, no beeps
   .venv/bin/python pi/bite_watch.py --eval        # guided accuracy session (see EVAL_SCRIPT)
+  .venv/bin/python pi/bite_watch.py --mode baseline --no-web -q   # what the service runs
 """
 
 import argparse
@@ -36,9 +46,12 @@ import asyncio
 import csv
 import math
 import os
+import signal
+import socket
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -50,6 +63,7 @@ import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
+from eventlog import DEFAULT_DB, EventLog, wall
 from speaker import ALERT_WAV, Speaker, make_beep
 
 MODELS = Path(__file__).resolve().parent / "models"
@@ -123,6 +137,10 @@ EVAL_FIELDS = ["t", "label", "hand", "face", "ratio", "best_finger", "tips_near"
                "palm_mouth", "palm_chin", "lip_gap", "jaw", "chew", "near", "in_bite", "fired", "fps"]
 PALM_PTS = (0, 5, 9, 13, 17)   # wrist + the 4 knuckles
 
+SESSION_TOUCH_S = 60    # refresh the open session's end_time this often (crash -> at most 1 min lost)
+CAMERA_LOST_S = 10      # no frames for this long -> exit with an error so systemd restarts us
+WATCHDOG_PING_S = 5     # tell systemd we're alive (from the camera loop, so a hung loop gets restarted)
+
 SPEAKER_CHECK_S = 30    # while idle, check the speaker link this often (reconnect BEFORE a bite, not during)
 
 STREAM_FPS = 10         # max frames/s sent to the browser
@@ -148,14 +166,35 @@ class State:
         self.near = False
         self.in_bite = False
         self.bite_t = 0.0         # monotonic time the current bite was detected
+        self.event_key = None     # event-log key of the current bite (for alert_fired)
         self.alerts = 0           # beeps played this run
         self.speaker_ok = None    # None = sound disabled
         self.label = None         # current eval scenario (None = not recording)
         self.running = True
+        self.exit_code = 0        # nonzero -> systemd sees a failure and restarts us
         self.camera_ready = threading.Event()
 
 
 S = State()
+
+
+def sd_notify(msg):
+    """
+    Talk to systemd (Type=notify): READY=1 once the camera + models work,
+    WATCHDOG=1 regularly. Same protocol as libsystemd's sd_notify(), no
+    dependency. Does nothing when not started by systemd.
+    """
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]   # abstract socket namespace
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(msg.encode())
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- geometry
@@ -232,6 +271,18 @@ def eval_script():
     S.running = False
 
 
+def confidence(ev, args, near_frac=None):
+    """
+    0..1 heuristic score for one bite (NOT a calibrated probability), stored so
+    later we can check whether low-score events are the false alarms:
+      half: how steadily the finger stayed at the mouth during the bite
+      half: how strong the mouth movement was, relative to --chew (2x threshold = full marks)
+    """
+    steady = ev["near"] / ev["frames"] if ev["frames"] else (near_frac if near_frac is not None else 1.0)
+    chew = min(1.0, (ev["chew_peak"] or 0.0) / (2 * args.chew))
+    return round(0.5 * steady + 0.5 * chew, 3)
+
+
 def chew_activity(history, since):
     """
     How much the mouth moved recently: the range (max - min) of the lip gap and of
@@ -247,7 +298,17 @@ def chew_activity(history, since):
 
 
 # ---------------------------------------------------------------- vision loop
-def vision_loop(args, rec=None):
+def run_vision(args, rec, log):
+    """Thread entry: any crash in the camera loop ends the process with an error (-> systemd restart)."""
+    try:
+        vision_loop(args, rec, log)
+    except Exception:
+        traceback.print_exc()
+        S.exit_code = 1
+        S.running = False
+
+
+def vision_loop(args, rec=None, log=None):
     cap = cv2.VideoCapture(args.camera, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # USB cams deliver MJPG faster than raw YUYV
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
@@ -255,6 +316,7 @@ def vision_loop(args, rec=None):
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always grab the newest frame, don't queue stale ones
     if not cap.isOpened() or not cap.read()[0]:
         print(f"ERROR: cannot open camera {args.camera}. Is another program using it? Check: fuser -v /dev/video{args.camera}")
+        S.exit_code = 1
         S.running = False
         cap.release()
         return
@@ -278,6 +340,7 @@ def vision_loop(args, rec=None):
         num_faces=1,
     ))
     S.camera_ready.set()   # models loaded too: safe to start the web view / eval prompts
+    sd_notify("READY=1")
 
     # The face model runs on its own thread, in parallel with the hand model.
     # MediaPipe releases the GIL during inference, so the two use separate CPU
@@ -298,16 +361,33 @@ def vision_loop(args, rec=None):
     idle_tick = 0
     hand_ms = face_ms = 0.0
     chin = None              # chin point (px), for the chin-rest feature
+    last_frame = time.monotonic()
+    last_ping = 0.0
+    # event log state
+    session = None           # event-log key of the open desk session
+    last_face_seen = 0.0
+    last_touch = 0.0
+    event = None             # event-log key of the open bite
+    ev = None                # stats of the open bite, for its confidence score
 
-    print(f"Watching. hand={args.hand_model} thresh={args.thresh} chew={args.chew} hold={args.hold}s "
-          f"near-frac={args.near_frac}  Ctrl+C to stop.")
+    print(f"Watching. mode={args.mode} hand={args.hand_model} thresh={args.thresh} chew={args.chew} "
+          f"hold={args.hold}s near-frac={args.near_frac}  Ctrl+C to stop.")
     while S.running:
         ok, frame = cap.read()
         if not ok:
+            if time.monotonic() - last_frame > CAMERA_LOST_S:
+                print(f"ERROR: no frames from camera {args.camera} for {CAMERA_LOST_S}s (unplugged?). Exiting.")
+                S.exit_code = 1
+                S.running = False
+                break
             time.sleep(0.05)
             continue
         h, w = frame.shape[:2]
         now = time.monotonic()
+        last_frame = now
+        if now - last_ping >= WATCHDOG_PING_S:
+            last_ping = now
+            sd_notify("WATCHDOG=1")
 
         # --- detect ------------------------------------------------------
         t_inf = time.perf_counter()
@@ -354,6 +434,22 @@ def vision_loop(args, rec=None):
         while mouth_hist and now - mouth_hist[0][0] > args.chew_window:
             mouth_hist.popleft()
 
+        # --- desk session: starts when a face shows up, ends after --away s without one
+        if log is not None:
+            if face_now:
+                last_face_seen = now
+                if session is None:
+                    session = log.start_session(args.mode, wall(now))
+                    last_touch = now
+                    print(f"[{datetime.now():%H:%M:%S}] session started ({args.mode})")
+                elif now - last_touch >= SESSION_TOUCH_S:
+                    log.touch_session(session, wall(now))
+                    last_touch = now
+            elif session is not None and now - last_face_seen > args.away and event is None:
+                log.touch_session(session, wall(last_face_seen))
+                session = None
+                print(f"[{datetime.now():%H:%M:%S}] session ended (no face for {args.away:.0f}s)")
+
         # --- finger: closest fingertip to the mouth, normalized ----------
         ratio, best_tip = None, None
         if last_face and hand_res.hand_landmarks:
@@ -379,7 +475,10 @@ def vision_loop(args, rec=None):
         elif near_since is not None and now - last_near > args.gap:
             # streak over (allow brief detection dropouts of up to --gap seconds)
             if S.in_bite:
-                print(f"  ...ended after {now - near_since:.1f}s")
+                print(f"  ...ended after {last_near - near_since:.1f}s")
+            if event is not None:
+                log.end_event(event, wall(near_since), wall(last_near), confidence(ev, args))
+                event = ev = None
             near_since = None
             with S.lock:
                 S.in_bite = False
@@ -395,13 +494,25 @@ def vision_loop(args, rec=None):
                 and now - near_since >= args.hold and chewing
                 and near and near_frac >= args.near_frac):
             fired = True
+            if log is not None:
+                # Logged when it FIRES (not when it ends), so a crash mid-bite still keeps it.
+                # start_time = when the finger arrived, not when the rule fired.
+                ev = {"frames": 0, "near": 0, "chew_peak": chew}
+                event = log.start_event("bite", wall(near_since), session, confidence(ev, args, near_frac))
             with S.lock:
                 S.in_bite = True
                 S.bite_t = now
+                S.event_key = event
                 S.count += 1
                 n = S.count
             print(f"[{datetime.now():%H:%M:%S}] BITE #{n}  (finger at mouth {now - near_since:.1f}s, "
                   f"ratio={ratio if ratio is not None else float('nan'):.2f}, chew={chew:.3f})")
+
+        if ev is not None:
+            ev["frames"] += 1
+            ev["near"] += near
+            if chew is not None:
+                ev["chew_peak"] = max(ev["chew_peak"], chew)
 
         # --- eval recording: numbers only, never pixels ---------------------
         if rec is not None:
@@ -457,6 +568,12 @@ def vision_loop(args, rec=None):
                     S.jpeg = buf.tobytes()   # stays in RAM, overwritten every time
         del frame, rgb, image                # discard the frame
 
+    # Shutting down: close whatever is open so durations/end times are right.
+    if log is not None:
+        if event is not None:
+            log.end_event(event, wall(near_since), wall(last_near), confidence(ev, args))
+        if session is not None:
+            log.touch_session(session, wall(last_face_seen))
     cap.release()
     face_pool.shutdown(wait=True)
     hands.close()
@@ -464,7 +581,7 @@ def vision_loop(args, rec=None):
 
 
 # ---------------------------------------------------------------- alert loop
-def alert_loop(args, spk):
+def alert_loop(args, spk, log=None):
     """
     Own thread, so Bluetooth (connects can block for seconds) never stalls the camera.
     Polls S.in_bite every 20 ms: beep at bite start, then every --repeat s while it lasts.
@@ -480,7 +597,7 @@ def alert_loop(args, spk):
     while S.running:
         now = time.monotonic()
         with S.lock:
-            in_bite, bite_t = S.in_bite, S.bite_t
+            in_bite, bite_t, event_key = S.in_bite, S.bite_t, S.event_key
 
         if in_bite:
             first = beeped_for != bite_t
@@ -490,6 +607,8 @@ def alert_loop(args, spk):
                     S.alerts += 1
                 if first:
                     beeped_for = bite_t
+                    if log is not None and event_key is not None:
+                        log.mark_alert(event_key)
                     # queued into the live stream; it reaches the speaker within ~0.1 s (ALSA buffer)
                     print(f"  ALERT  (detect->queued {1000 * (now - bite_t):.0f} ms)")
         elif now - last_check >= SPEAKER_CHECK_S and not spk.is_playing():
@@ -685,6 +804,12 @@ def main():
                     help="lite: ~2x faster hand landmarks (default); full: the Tasks model")
     ap.add_argument("--hands", type=int, default=1, help="max hands to track (1 is much faster on a Pi 4)")
     ap.add_argument("--idle-skip", type=int, default=2, help="when no hand is visible, run the hand model every Nth frame")
+    ap.add_argument("--mode", choices=("active", "baseline"), default="active",
+                    help="active: log + beep. baseline: log only, no beep, speaker untouched")
+    ap.add_argument("--db", default=str(DEFAULT_DB), help="SQLite event log")
+    ap.add_argument("--no-db", action="store_true", help="don't log events (implied by --eval)")
+    ap.add_argument("--away", type=float, default=300,
+                    help="seconds without a face before the desk session ends")
     ap.add_argument("--repeat", type=float, default=2.0, help="seconds between beeps while a bite continues")
     ap.add_argument("--no-sound", action="store_true", help="don't beep (count only)")
     ap.add_argument("--eval", action="store_true", help="guided accuracy session; logs numbers to data/eval/")
@@ -704,6 +829,20 @@ def main():
         os.close(devnull)
         sys.stderr = os.fdopen(py_err, "w", buffering=1)
 
+    # systemd stops us with SIGTERM: turn it into the same clean shutdown as Ctrl+C,
+    # so the open bite/session get their end times.
+    def on_sigterm(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_sigterm)
+
+    if args.mode == "baseline":
+        args.no_sound = True     # baseline = observe only; don't even hold the speaker stream open
+
+    log = None
+    if not (args.no_db or args.eval):
+        log = EventLog(args.db)
+        print(f"Logging events to {args.db}")
+
     rec = rec_file = rec_path = None
     if args.eval:
         args.verbose = False     # keep the terminal readable for the prompts
@@ -713,19 +852,21 @@ def main():
         rec = csv.DictWriter(rec_file, fieldnames=EVAL_FIELDS)
         rec.writeheader()
 
-    worker = threading.Thread(target=vision_loop, args=(args, rec), daemon=True)
+    worker = threading.Thread(target=run_vision, args=(args, rec, log), daemon=True)
     worker.start()
 
     if not args.no_sound:
         if not ALERT_WAV.exists():
             make_beep()
         spk = Speaker()
-        threading.Thread(target=alert_loop, args=(args, spk), daemon=True).start()
+        threading.Thread(target=alert_loop, args=(args, spk, log), daemon=True).start()
 
     # Don't start the web page until the camera works - fail loudly instead.
     while not S.camera_ready.wait(0.2):
         if not S.running or not worker.is_alive():
-            return
+            if log is not None:
+                log.close()
+            sys.exit(S.exit_code or 1)
 
     try:
         if args.eval:
@@ -744,13 +885,16 @@ def main():
         pass
     finally:
         S.running = False
-        worker.join(timeout=3)
+        worker.join(timeout=5)   # the camera loop closes the open bite/session on its way out
+        if log is not None:
+            log.close()          # flush queued writes
         if not args.no_sound:
             spk.close()
         if rec_file is not None:
             rec_file.close()
             print_eval_summary(rec_path)
         print(f"Stopped. Total bites this run: {S.count}, beeps: {S.alerts}")
+    sys.exit(S.exit_code)
 
 
 if __name__ == "__main__":

@@ -45,17 +45,19 @@ Precision ≥ 90%, recall ≥ 85%, bite-to-alert < 1.5 s, uptime ≥ 99% during 
 - Backend framework: FastAPI.
 - Changing network config over SSH can drop the connection. Warn me before doing it.
 
-## Current phase: logging + unattended running (next: SQLite, baseline mode, systemd)
+## Current phase: running unattended in active mode (logging + systemd service done)
 Done so far (prototype in `pi/bite_watch.py`):
 - **Detection:** lite hand model (legacy `mp.solutions.hands`, `model_complexity=0`, ~47 ms) + face model, run in parallel threads: ~12 FPS with a hand up. Bite rule: fingertip within `--thresh 0.30` face-widths of the mouth in ≥ 80% of the last `--hold 0.7` s (and on the firing frame) **and** mouth movement ≥ `--chew 0.06`. Mouth-to-beep ≈ 1.2–1.3 s.
 - **Alerts:** `pi/speaker.py` keeps one always-on `aplay` stream of silence to the XB100 and mixes the beep in (no per-beep wake-up; the speaker doesn't auto-sleep). Beep repeats every `--repeat 2` s while a bite lasts. PipeWire/WirePlumber are masked for my user so BlueALSA owns Bluetooth; the morning alarm also plays via `aplay -D bluealsa`.
 - **Accuracy tooling:** `bite_watch.py --eval` runs a guided 11-scenario session and logs per-frame numbers (no images) to `data/eval/` (gitignored). `pi/eval_replay.py` re-scores session CSVs with other parameters (`--grid` to search). Second session (unseen data): 3/3 bite scenarios caught, 0 false alarms.
 
+- **Logging:** `pi/eventlog.py` (SQLite, one writer thread). Events carry a `session_id`; a session = a stretch at the desk (face seen, ends after `--away 300` s without one), `end_time` refreshed every minute. Times are UTC ISO 8601. `confidence` is a 0..1 heuristic (finger steadiness + chew strength), not a probability. Summary: `eventlog.py --db <path>`.
+- **Modes:** `--mode active` (default, beeps) / `--mode baseline` (log only, speaker untouched).
+- **Service:** `overseer-bite-watch.service`, installed/updated by `deploy/install.sh` (re-run after every code change). Runs as system user `overseer` (groups video, audio) from `/opt/overseer` (copied Python 3.12 + venv from `requirements.lock` + copy of `pi/`), DB at `/var/lib/overseer/overseer.db`. Type=notify + watchdog, Restart=always, no IP sockets (IPAddressDeny=any), `--no-web`. Currently `--mode active` (baseline week skipped by choice on Dec 1 2026, so there's no pre-alert baseline; compare the first active week against later weeks instead). Stop it before dev/eval runs (it holds the camera).
+
 Next step:
-1. SQLite logging (`events`, `sessions` tables above).
-2. Baseline mode: log everything, no beep.
-3. systemd service: start on boot, restart on crash, non-root user, debug view disabled.
-4. Run the baseline week. Dashboard, phone detection and the Desk Sentinel arm (`docs/ideas.md`) come after.
+1. The 09:00 `face_monitor.py` cron alarm is **paused** (commented out in george's crontab, Dec 1 2026) because the service holds the camera. Fix later, e.g. a systemd timer + unit with `Conflicts=overseer-bite-watch.service`.
+2. Collect a week of real data, then the dashboard. Phone detection and the Desk Sentinel arm (`docs/ideas.md`) come after.
 
 Open question: in eval session 2, the chin-rest and hands-around scenarios showed a hand in only ~1% of frames. Check whether the hand model misses a hand resting on the chin, because baseline counts could miss bites if it does.
 
