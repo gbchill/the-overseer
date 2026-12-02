@@ -1,9 +1,39 @@
 # Problem Statement
 
-## Problem
+## The problem
 
-This is the problem statement in my own words. So basically the problem is is I'm biting my nails at my desk, resulting in poor hygiene and bad health and me getting sick. So the goal of this, application is to practice. I want to be able to code this, right? So know everything, the ins and outs of this. Right now, I don't want it to. I have the Bluetooth set up and stuff like that, but I don't want it to make noise right now. I just want it to maybe, I don't know, just increase a number or something. If I bring it close to my mouth, right, and stuff like that. Instead of doing that, look at right now. Also, the idea of this is to help me break this habit, because I do this habit when I'm at my desk, most always when I get locked in deep work, and this is not a good habit to do. So I'm trying to break it and do it through actual scientific way. So bring awareness to this habit. That's the goal of this project.
+I bite my nails at my desk, and almost always when I'm deep in focused work. It's bad for hygiene and health (it's an easy way to get sick), and because it happens on autopilot, willpower alone hasn't worked: I usually don't notice I'm doing it.
 
-## First prototype request
+## The approach
 
-Unrelated to this goal is to be updated on my resume, so I want to do it very quickly, and I want to use AI to help me speed up the process, but at the same time, I want to understand what is happening right now within this Raspberry Pi. There's some other code within there. I'm not using that code. I know there's some code with like the camera and stuff like that. Let's just make sure to like either delete it or change it. Make sure this is clean. Right. So the idea of this camera is always running, right? And then this camera is always running, and it'll always like identify when I'm biting my nails or stuff like that. Let's create a quick prototype. I guess the first thing I want you to try to do is create a prototype where I'll turn my camera off, and I can see like maybe like we can like see, or I don't know how we can see, maybe like within localhost or something, like a dashboard view or something where we can view in real time, or maybe just in the terminal increase by 1. Like I want to see what my camera sees. That's the goal, right? I want to see the model actually running and understanding and verify if anyone has done this before, right? Is there anyone else done like something that will help prevent biting their fingers? Right, I want to like see the camera, what the camera sees and what the model sees in the computer vision and work. How would I go about doing that?
+Habit-reversal training, the standard behavioural treatment for nail biting, starts with **awareness**: catching the habit every time it happens, in the moment. That's the part a computer can do reliably and a person can't. So the goal is a device that:
+
+1. **Notices** a bite in real time and tells me immediately, with a short sound, so I become aware of it while it's happening.
+2. **Measures** it, logging every event so I can see when and how often it happens and whether it's improving.
+
+## Requirements
+
+- **Detection:** a webcam at my desk; a bite is a fingertip at the mouth for about a second while the mouth is moving.
+- **Avoid false alarms** for the common look-alikes: chin or cheek resting on a hand, drinking or eating, scratching my face or adjusting glasses, and hands briefly passing in front of my face.
+- **Alert:** a sound through a Bluetooth speaker, repeated while the bite continues.
+- **Logging:** events (type, start/end, duration, confidence, whether an alert fired) and desk sessions, so the rate can be measured per hour at the desk.
+- **Runs unattended:** on a Raspberry Pi 4, starts on boot, recovers from crashes.
+- **Secondary:** detect picking up my phone, logged as a separate event type.
+
+## Privacy constraints
+
+The camera faces me all day, so privacy is a hard requirement, not a feature:
+
+- Frames are processed in memory and discarded. No images or video are ever written to disk.
+- Nothing on the network can view the camera. Only event data (timestamps, durations, types) is stored.
+- Any dashboard is LAN-only and password-protected.
+
+## Success criteria
+
+| Metric | Target |
+|---|---|
+| Precision (alerts that were real bites) | ≥ 90% |
+| Recall (bites that were caught) | ≥ 85% |
+| Bite-to-alert latency | < 1.5 s |
+| Uptime during desk hours | ≥ 99% |
+| Daily bites after 6 weeks, vs. the first week | ≥ 50% fewer |
