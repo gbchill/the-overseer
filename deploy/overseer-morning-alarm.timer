@@ -1,14 +1,14 @@
-# Daily 08:00 (local time, America/Phoenix) morning alarm.
+# Daily 09:00 (local time, America/Phoenix) morning alarm.
 #   systemctl list-timers overseer-morning-alarm.timer
 
 [Unit]
-Description=The Overseer - morning alarm at 08:00
+Description=The Overseer - morning alarm at 09:00
 
 [Timer]
-OnCalendar=*-*-* 08:00:00
+OnCalendar=*-*-* 09:00:00
 # Default accuracy is 1 min; fire on the second.
 AccuracySec=1s
-# If the Pi was off at 08:00, don't sound the alarm late after boot.
+# If the Pi was off at 09:00, don't sound the alarm late after boot.
 Persistent=false
 
 [Install]

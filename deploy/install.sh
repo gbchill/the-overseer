@@ -75,7 +75,7 @@ done
 sudo systemctl daemon-reload
 sudo systemctl enable "$UNIT" >/dev/null
 sudo systemctl restart "$UNIT"
-# Morning alarm: only the timer is enabled; it starts the alarm service at 08:00.
+# Morning alarm: only the timer is enabled; it starts the alarm service at 09:00.
 sudo systemctl enable --now overseer-morning-alarm.timer >/dev/null
 
 sleep 3

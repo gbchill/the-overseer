@@ -70,7 +70,7 @@ A camera pointed at my face all day had to be designed carefully:
 
 ## Morning alarm
 
-The project started as a wake-up enforcer, and that still runs. A systemd timer fires at 08:00, stops the detector to free the camera, and plays an alarm until a face is detected at the desk. Then the detector restarts automatically (`Conflicts=` + `OnSuccess=`/`OnFailure=`).
+The project started as a wake-up enforcer, and that still runs. A systemd timer fires at 09:00, stops the detector to free the camera, and plays an alarm until a face is detected at the desk. Then the detector restarts automatically (`Conflicts=` + `OnSuccess=`/`OnFailure=`).
 
 ## Tech stack
 

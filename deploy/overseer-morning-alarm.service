@@ -1,5 +1,5 @@
 # The Overseer - morning alarm (plays until a face is seen, max 2 plays).
-# Started by overseer-morning-alarm.timer at 08:00. Installed by deploy/install.sh.
+# Started by overseer-morning-alarm.timer at 09:00. Installed by deploy/install.sh.
 #
 # The bite watcher holds the camera, so starting this unit stops it (Conflicts=,
 # and After= makes the alarm wait until the camera is released). Whether the alarm

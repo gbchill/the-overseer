@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Morning alarm: play alarm_time.wav on the XB100 until a face is seen (max 2 plays).
 
-Runs daily at 08:00 from overseer-morning-alarm.timer (see deploy/). The service
+Runs daily at 09:00 from overseer-morning-alarm.timer (see deploy/). The service
 stops overseer-bite-watch first (it holds the camera) and restarts it afterwards.
 Frames stay in memory only; nothing is written to disk.
 """
